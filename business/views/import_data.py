@@ -440,7 +440,6 @@ class SparkRegionUserPurchasePowerView(APIView):
                     result.append(data)
                 return SuccessResponse(data=result)
 
-
 class SparkUserCategoryPreferenceView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:
@@ -489,13 +488,13 @@ class SparkUserCategoryPreferenceView(APIView):
                     result_pd = result_df.toPandas()
                     result = result_pd.to_dict('records')
                     
-                    # Stop Spark session
-                    # spark.stop()
                     return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
                 # Suppress console error output
                 pass  # HDFS error silently handled
+            finally:
+                stop_spark_session(spark)
             
             # If no files found in HDFS or HDFS unavailable, use fallback
             sql = """SELECT c.name AS `name`, COUNT(o.id) AS `value`
@@ -718,13 +717,13 @@ class SparkTopRegionUserPurchasePowerView(APIView):
                             result_pd = result_df.toPandas()
                             result = result_pd.to_dict('records')
                             
-                            # Stop Spark session
-                            # spark.stop()
                             return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
                 # Suppress console error output
                 pass  # HDFS error silently handled
+            finally:
+                stop_spark_session(spark)
             
             # If no files found in HDFS or HDFS unavailable, use fallback
             sql = """SELECT IFNULL(o.province, '未知地区') AS `name`, 
@@ -845,8 +844,6 @@ class SparkUserActivityDistributionView(APIView):
                             result_pd = result_df.toPandas()
                             result = result_pd.to_dict('records')
                             
-                            # Stop Spark session
-                            # spark.stop()
                             return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
@@ -1520,7 +1517,7 @@ class SparkRegionUserActivityTrendView(APIView):
                     result.append(data)
                 return SuccessResponse(data=result)
 
-
+#todo
 class SparkRegionUserBehaviorIntensityView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:
