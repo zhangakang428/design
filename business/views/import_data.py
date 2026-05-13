@@ -5,6 +5,9 @@ from business.models import Orders, Goods, Category, Address
 from system.models import User as SystemUser
 import io
 import csv
+import atexit
+import threading
+import time
 from datetime import datetime
 import pandas as pd
 
@@ -112,6 +115,136 @@ except ImportError:
     SPARK_AVAILABLE = False
 
 
+SPARK_MASTER_URL = "spark://localhost:7077"
+HDFS_DEFAULT_FS = "hdfs://localhost:9000"
+SPARK_SERVICE_APP_NAME = "EcommerceAnalysisSparkService"
+SPARK_IDLE_TIMEOUT_SECONDS = 30
+SPARK_IDLE_CHECK_SECONDS = 5
+_spark_session_lock = threading.RLock()
+_shared_spark_session = None
+_last_spark_access = 0
+_spark_idle_monitor_started = False
+
+
+def _new_cluster_spark_session():
+    builder = SparkSession.builder \
+        .master(SPARK_MASTER_URL) \
+        .appName(SPARK_SERVICE_APP_NAME) \
+        .config("spark.executor.instances", "2") \
+        .config("spark.executor.cores", "20") \
+        .config("spark.cores.max", "40") \
+        .config("spark.executor.memory", "1g") \
+        .config("spark.dynamicAllocation.enabled", "false") \
+        .config("spark.scheduler.mode", "FAIR") \
+        .config("spark.default.parallelism", "40") \
+        .config("spark.sql.shuffle.partitions", "40") \
+        .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
+        .config("spark.hadoop.fs.defaultFS", HDFS_DEFAULT_FS) \
+        .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
+        .config("spark.hadoop.ipc.client.max.retries", "3") \
+        .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
+        .config("spark.hadoop.rpc.message.max.size", "268435456") \
+        .config("spark.network.timeout", "800s") \
+        .config("spark.executor.heartbeatInterval", "60s") \
+        .config("spark.hadoop.io.file.buffer.size", "134217728") \
+        .config("spark.hadoop.client.socket-timeout", "1200000") \
+        .config("spark.hadoop.datanucleus.cache.collections", "false")
+
+    spark = builder.getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    return spark
+
+
+def create_cluster_spark_session(app_name):
+    global _last_spark_access, _shared_spark_session
+
+    with _spark_session_lock:
+        try:
+            current_master = _shared_spark_session.sparkContext.master if _shared_spark_session else None
+            stopped = _shared_spark_session.sparkContext._jsc is None if _shared_spark_session else True
+        except Exception:
+            current_master = None
+            stopped = True
+
+        if _shared_spark_session is None or stopped or current_master != SPARK_MASTER_URL:
+            if _shared_spark_session is not None:
+                try:
+                    _shared_spark_session.stop()
+                except Exception:
+                    pass
+            _shared_spark_session = _new_cluster_spark_session()
+            _start_spark_idle_monitor_locked()
+
+        _last_spark_access = time.time()
+
+    sc = _shared_spark_session.sparkContext
+    sc.setJobGroup(app_name, app_name, interruptOnCancel=True)
+    sc.setLocalProperty("spark.scheduler.pool", app_name)
+    return _shared_spark_session
+
+
+def stop_spark_session(spark):
+    if spark:
+        try:
+            spark.sparkContext.setJobGroup(None, None)
+            spark.sparkContext.setLocalProperty("spark.scheduler.pool", None)
+        except Exception:
+            pass
+
+
+def shutdown_cluster_spark_session():
+    global _shared_spark_session
+
+    with _spark_session_lock:
+        if _shared_spark_session:
+            try:
+                _shared_spark_session.stop()
+            except Exception:
+                pass
+            _shared_spark_session = None
+
+
+def _start_spark_idle_monitor_locked():
+    global _spark_idle_monitor_started
+
+    if _spark_idle_monitor_started:
+        return
+    monitor = threading.Thread(target=_spark_idle_monitor_loop, daemon=True)
+    monitor.start()
+    _spark_idle_monitor_started = True
+
+
+def _spark_has_active_jobs(spark):
+    try:
+        return bool(spark.sparkContext.statusTracker().getActiveJobIds())
+    except Exception:
+        return False
+
+
+def _spark_idle_monitor_loop():
+    global _shared_spark_session
+
+    while True:
+        time.sleep(SPARK_IDLE_CHECK_SECONDS)
+        with _spark_session_lock:
+            spark = _shared_spark_session
+            if not spark:
+                continue
+            idle_seconds = time.time() - _last_spark_access
+            if idle_seconds < SPARK_IDLE_TIMEOUT_SECONDS:
+                continue
+            if _spark_has_active_jobs(spark):
+                continue
+            try:
+                spark.stop()
+            except Exception:
+                pass
+            _shared_spark_session = None
+
+
+atexit.register(shutdown_cluster_spark_session)
+
+
 def get_latest_file(file_list, prefix):
     import re
     # Filter files with the given prefix
@@ -153,24 +286,8 @@ class SparkRegionUserPurchasePreferenceView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisRegionUserPurchasePreference") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisRegionUserPurchasePreference")
             
             # Read data from HDFS directly using Spark
             try:
@@ -187,13 +304,13 @@ class SparkRegionUserPurchasePreferenceView(APIView):
                 result_pd = result_df.toPandas()
                 result = result_pd.to_dict('records')
                 
-                # Stop Spark session
-                # spark.stop()
                 return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
                 # Suppress console error output
                 pass  # HDFS error silently handled
+            finally:
+                stop_spark_session(spark)
             
             # If no files found in HDFS or HDFS unavailable, use fallback
             sql = """SELECT IFNULL(o.province, '未知地区') AS `name`, 
@@ -257,24 +374,8 @@ class SparkRegionUserPurchasePowerView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisRegionUserPurchasePower") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisRegionUserPurchasePower")
             
             # Read data from HDFS directly using Spark
             try:
@@ -361,24 +462,8 @@ class SparkUserCategoryPreferenceView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisUserCategoryPreference") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisUserCategoryPreference")
             
             # Read data from HDFS directly using Spark
             try:
@@ -474,24 +559,8 @@ class SparkCategoryPurchaseFrequencyView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisCategoryPurchaseFrequency") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisCategoryPurchaseFrequency")
             
             # Read data from HDFS
             try:
@@ -592,7 +661,7 @@ class SparkCategoryPurchaseFrequencyView(APIView):
                     result.append(data)
                 return SuccessResponse(data=result)
 
-
+#测试提交任务到spark集群
 class SparkTopRegionUserPurchasePowerView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:
@@ -616,24 +685,8 @@ class SparkTopRegionUserPurchasePowerView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisTopRegionUserPurchasePower") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisTopRegionUserPurchasePower")
             
             # Read data from HDFS
             try:
@@ -748,24 +801,8 @@ class SparkUserActivityDistributionView(APIView):
             return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisUserActivityDistribution") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisUserActivityDistribution")
             
             # Read data from HDFS
             try:
@@ -933,24 +970,8 @@ class SparkPurchaseConversionRateView(APIView):
             return SuccessResponse(data=formatted_result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisPurchaseConversionRate") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisPurchaseConversionRate")
             
             # Read data from HDFS
             try:
@@ -1180,24 +1201,8 @@ class SparkUserCategoryRetentionView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisUserCategoryRetention") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisUserCategoryRetention")
             
             # Read data from HDFS
             try:
@@ -1318,24 +1323,8 @@ class SparkPurchaseIntentionPredictionView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisPurchaseIntentionPrediction") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisPurchaseIntentionPrediction")
             
             # Read data from HDFS
             try:
@@ -1455,24 +1444,8 @@ class SparkRegionUserActivityTrendView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisRegionUserActivityTrend") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisRegionUserActivityTrend")
             
             # Read data from HDFS
             try:
@@ -1569,24 +1542,8 @@ class SparkRegionUserBehaviorIntensityView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisRegionUserBehaviorIntensity") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisRegionUserBehaviorIntensity")
             
             # Read data from HDFS
             try:
@@ -1675,24 +1632,8 @@ class SparkCityUserPurchaseBehaviorTrendView(APIView):
             return SuccessResponse(data=mock_data)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisCityUserPurchaseBehaviorTrend") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisCityUserPurchaseBehaviorTrend")
             
             # Read data from HDFS
             try:
@@ -1811,24 +1752,8 @@ class SparkCategoryPurchaseAmountView(APIView):
                 return SuccessResponse(data=result)
         
         try:
-            # Initialize Spark session
-            spark = SparkSession.builder \
-                .appName("EcommerceAnalysisCategoryPurchaseAmount") \
-                .config("spark.hadoop.dfs.client.use.datanode.hostname", "true") \
-                .config("spark.hadoop.fs.defaultFS", "hdfs://localhost:9000") \
-                .config("spark.hadoop.ipc.maximum.data.length", "268435456") \
-                .config("spark.hadoop.ipc.client.max.retries", "3") \
-                .config("spark.hadoop.ipc.client.connect.max.retries", "3") \
-                .config("spark.hadoop.rpc.message.max.size", "268435456") \
-                .config("spark.network.timeout", "800s") \
-                .config("spark.executor.heartbeatInterval", "60s") \
-                .config("spark.hadoop.io.file.buffer.size", "134217728") \
-                .config("spark.hadoop.client.socket-timeout", "1200000") \
-                .config("spark.hadoop.datanucleus.cache.collections", "false") \
-                .getOrCreate()
-            
-            # Set Spark log level to FATAL to hide errors
-            spark.sparkContext.setLogLevel("FATAL")
+            # Initialize Spark session on the standalone Spark cluster.
+            spark = create_cluster_spark_session("EcommerceAnalysisCategoryPurchaseAmount")
             
             # Read data from HDFS
             try:
