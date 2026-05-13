@@ -1,0 +1,87 @@
+py
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environment
+venv/
+env/
+.venv/
+ENV/
+
+# Django
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+media/
+
+# Static files
+staticfiles/
+static_root/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Test / coverage
+.coverage
+htmlcov/
+.pytest_cache/
+.tox/
+.cache/
+
+# Migrations cache
+*/migrations/__pycache__/
+
+# Python packaging
+build/
+dist/
+*.egg-info/
+
+# MySQL / database backups
+*.sql
+*.sqlite3
+
+# Celery
+celerybeat-schedule
+celerybeat.pid
+
+# Redis dump
+dump.rdb
+
+# Node / frontend if using Vue
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+dist/
+
+# Logs
+logs/
+*.log
+
+# Uploaded files
+uploads/
+
+# Gunicorn / uwsgi
+*.pid
+*.sock
+
+# Docker
+docker-compose.override.yml
