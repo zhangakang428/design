@@ -9,7 +9,14 @@ import atexit
 import threading
 import time
 from datetime import datetime
+import logging
 import pandas as pd
+# 配置基础日志
+logging.basicConfig(
+    level=logging.INFO,  # 级别：DEBUG < INFO < WARNING < ERROR < CRITICAL
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
 
 
 class ImportDataToHDFS(APIView):
@@ -351,7 +358,6 @@ class SparkRegionUserPurchasePreferenceView(APIView):
                     result.append(data)
                 return SuccessResponse(data=result)
 
-
 class SparkRegionUserPurchasePowerView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:
@@ -376,6 +382,7 @@ class SparkRegionUserPurchasePowerView(APIView):
         try:
             # Initialize Spark session on the standalone Spark cluster.
             spark = create_cluster_spark_session("EcommerceAnalysisRegionUserPurchasePower")
+            # print("hello")
             
             # Read data from HDFS directly using Spark
             try:
@@ -395,6 +402,7 @@ class SparkRegionUserPurchasePowerView(APIView):
                 
                 # Stop Spark session
                 # spark.stop()
+                logging.error("接口SparkRegionUserPurchasePowerView中spark提交并且任务完成")
                 return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
@@ -439,7 +447,7 @@ class SparkRegionUserPurchasePowerView(APIView):
                     data = dict(zip(columns, row))
                     result.append(data)
                 return SuccessResponse(data=result)
-
+#todo page2
 class SparkUserCategoryPreferenceView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:
@@ -487,7 +495,7 @@ class SparkUserCategoryPreferenceView(APIView):
                     # Convert to Pandas and then to dictionary list
                     result_pd = result_df.toPandas()
                     result = result_pd.to_dict('records')
-                    
+                    logging.error("接口SparkUserCategoryPreferenceView提交任务并且完成")
                     return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
@@ -766,7 +774,7 @@ class SparkTopRegionUserPurchasePowerView(APIView):
                     result.append(data)
                 return SuccessResponse(data=result)
 
-
+#todo page1
 class SparkUserActivityDistributionView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:
@@ -843,7 +851,7 @@ class SparkUserActivityDistributionView(APIView):
                             # Convert to Pandas and then to dictionary list
                             result_pd = result_df.toPandas()
                             result = result_pd.to_dict('records')
-                            
+                            logging.error("接口SparkUserActivityDistributionView中spark提交并且任务完成")
                             return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
@@ -1517,7 +1525,7 @@ class SparkRegionUserActivityTrendView(APIView):
                     result.append(data)
                 return SuccessResponse(data=result)
 
-#todo
+#todo page3
 class SparkRegionUserBehaviorIntensityView(APIView):
     def get(self, request):
         if not SPARK_AVAILABLE:

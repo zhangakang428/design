@@ -10,12 +10,13 @@ from datetime import datetime, timedelta
 from django.utils import timezone
 import pandas as pd
 import numpy as np
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from sklearn.metrics import mean_squared_error
 import warnings
 warnings.filterwarnings('ignore')
+from business.prediction_models import predict_purchase_intention, predict_city_purchase_trend
 
 
 # 用户
@@ -1447,6 +1448,119 @@ class CollectMyPage(APIView):
  
    
 
+# Deprecated duplicate kept out of URL exports by the final class below.
+class _unusedCityUserPurchaseBehaviorTrendView(APIView):
+    def get(self, request):
+        '''
+        Predict city user purchase behavior trend for next 7 days.
+
+        Response shape is kept as [{"name": city, "values": [day1..day7], "total": total}].
+        '''
+        try:
+            with connection.cursor() as cursor:
+                sql = """SELECT o.id as order_id, o.amount, o.user_id, o.create_time, o.city
+                         FROM orders o
+                         WHERE o.city IS NOT NULL AND o.city != '' AND o.create_time IS NOT NULL"""
+                cursor.execute(sql)
+                columns = [col[0] for col in cursor.description]
+                rows = cursor.fetchall()
+                order_data = [dict(zip(columns, row)) for row in rows]
+
+            df = pd.DataFrame(order_data)
+            if df.empty:
+                return SuccessResponse(data=[])
+
+            df['create_time'] = pd.to_datetime(df['create_time'], errors='coerce')
+            df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0)
+            df = df.dropna(subset=['create_time', 'city'])
+            if df.empty:
+                return SuccessResponse(data=[])
+
+            df['date'] = pd.to_datetime(df['create_time'].dt.date)
+            daily = df.groupby(['city', 'date']).agg(
+                amount=('amount', 'sum'),
+                order_count=('order_id', 'nunique'),
+                user_count=('user_id', 'nunique')
+            ).reset_index()
+
+            max_date = daily['date'].max()
+            min_date = daily['date'].min()
+            all_dates = pd.date_range(min_date, max_date, freq='D')
+            city_rank = daily[daily['date'] >= max_date - pd.Timedelta(days=30)].groupby('city').agg(
+                rank_amount=('amount', 'sum'),
+                rank_orders=('order_count', 'sum')
+            ).reset_index().sort_values(['rank_amount', 'rank_orders'], ascending=False)
+
+            global_daily = daily.groupby('date')['amount'].sum().reindex(all_dates, fill_value=0)
+            global_avg = global_daily.mean()
+            if global_avg > 0:
+                weekday_factors = (global_daily.groupby(global_daily.index.dayofweek).mean() / global_avg).clip(0.7, 1.3)
+            else:
+                weekday_factors = pd.Series([1.0] * 7, index=range(7))
+
+            predictions = []
+            for _, city_row in city_rank.iterrows():
+                city = city_row['city']
+                city_daily = daily[daily['city'] == city].set_index('date')['amount'].reindex(all_dates, fill_value=0)
+                last_7 = city_daily.tail(7)
+                prev_7 = city_daily.iloc[-14:-7] if len(city_daily) >= 14 else city_daily.iloc[:0]
+                last_14 = city_daily.tail(14)
+
+                recent_mean = last_7.mean() if len(last_7) else 0
+                longer_mean = last_14.mean() if len(last_14) else recent_mean
+                base_value = recent_mean * 0.7 + longer_mean * 0.3
+                if base_value <= 0:
+                    base_value = city_daily[city_daily > 0].mean()
+                if pd.isna(base_value) or base_value <= 0:
+                    base_value = 0
+
+                if len(prev_7) and prev_7.mean() > 0:
+                    trend_rate = (last_7.mean() - prev_7.mean()) / prev_7.mean()
+                    trend_rate = max(-0.25, min(0.25, float(trend_rate)))
+                else:
+                    trend_rate = 0
+
+                daily_values = []
+                for day in range(7):
+                    forecast_date = max_date + pd.Timedelta(days=day + 1)
+                    weekday_factor = float(weekday_factors.get(forecast_date.dayofweek, 1.0))
+                    trend_factor = 1 + trend_rate * ((day + 1) / 7)
+                    daily_value = max(0, base_value * weekday_factor * trend_factor)
+                    daily_values.append(round(float(daily_value), 2))
+
+                predictions.append({
+                    "name": city,
+                    "values": daily_values,
+                    "total": round(float(sum(daily_values)), 2)
+                })
+
+            return SuccessResponse(data=predictions)
+
+        except Exception as e:
+            print(f"Error in city forecast prediction: {str(e)}")
+            with connection.cursor() as cursor:
+                sql = """SELECT IFNULL(o.city, '鏈煡鍩庡競') AS `name`,
+                            ROUND(AVG(o.amount) * 7, 2) AS `value`
+                         FROM orders o
+                         WHERE o.city IS NOT NULL AND o.city != ''
+                         GROUP BY o.city
+                         ORDER BY SUM(o.amount) DESC LIMIT 10"""
+                cursor.execute(sql, None)
+                columns = [col[0] for col in cursor.description]
+                rows = cursor.fetchall()
+                result = []
+                for row in rows:
+                    data = dict(zip(columns, row))
+                    total_value = float(data['value']) if data['value'] is not None else 0.0
+                    daily_values = [round(total_value / 7, 2) for _ in range(7)]
+                    result.append({
+                        "name": data['name'],
+                        "values": daily_values,
+                        "total": round(float(sum(daily_values)), 2)
+                    })
+            return SuccessResponse(data=result)
+
+
 class UpdateCollect(APIView):
     # 修改
     def put(self, request):
@@ -2260,157 +2374,200 @@ class userCategoryRetentionView(APIView):
 
 
 # 统计-购买意向预测
+#todo
 class purchaseIntentionPredictionView(APIView):
     def get(self,request):
         '''
-        Predict purchase intention using Random Forest algorithm
+        Predict category purchase intention.
+
+        Response shape is kept as [{"name": category_name, "value": score}].
         '''
+        return SuccessResponse(data=predict_purchase_intention())
         try:
-            # Get all relevant data from the database
             with connection.cursor() as cursor:
-                # Get order data with category information
                 sql = """SELECT o.id as order_id, o.amount, o.user_id, o.create_time,
                             g.id as goods_id, g.price, g.views,
                             c.id as category_id, c.name as category_name
                      FROM orders o
                      JOIN goods g ON FIND_IN_SET(g.id, o.goodids) > 0
-                     JOIN category c ON g.category_id = c.id"""
-                
+                     JOIN category c ON g.category_id = c.id
+                     WHERE o.user_id IS NOT NULL AND o.create_time IS NOT NULL"""
                 cursor.execute(sql)
                 columns = [col[0] for col in cursor.description]
                 rows = cursor.fetchall()
                 order_data = [dict(zip(columns, row)) for row in rows]
-                
-                # Get user data
-                user_sql = "SELECT id, create_time FROM user ORDER BY id"
-                cursor.execute(user_sql)
-                user_columns = [col[0] for col in cursor.description]
-                user_rows = cursor.fetchall()
-                user_data = [dict(zip(user_columns, row)) for row in user_rows]
-                
-                # Get category data
+
                 category_sql = "SELECT id, name FROM category ORDER BY id"
                 cursor.execute(category_sql)
                 category_columns = [col[0] for col in cursor.description]
                 category_rows = cursor.fetchall()
                 category_data = [dict(zip(category_columns, row)) for row in category_rows]
-            
-            # Prepare data for Random Forest model
+
             df = pd.DataFrame(order_data)
-            
             if df.empty:
-                # Return default values if no data
-                default_categories = [cat['name'] for cat in category_data]
-                result = [{"name": cat, "value": 50.0} for cat in default_categories]
+                result = [{"name": cat['name'], "value": 50.0} for cat in category_data]
                 return SuccessResponse(data=result)
-            
-            # Feature engineering
-            df['create_time'] = pd.to_datetime(df['create_time'])
-            df['days_since_registration'] = (datetime.now() - df['create_time']).dt.days
-            
-            # Calculate user behavior metrics
-            user_metrics = df.groupby('user_id').agg({
-                'amount': ['mean', 'sum', 'count'],
-                'price': 'mean',
-                'days_since_registration': 'min'
-            }).reset_index()
-            
-            # Flatten column names
-            user_metrics.columns = ['user_id', 'avg_order_amount', 'total_spent', 'num_orders', 
-                                   'avg_price', 'days_since_registration']
-            
-            # Merge with order data to include user metrics
-            df = df.merge(user_metrics, on='user_id', how='left')
-            
-            # Prepare features for Random Forest
-            features_df = df[['category_id', 'price', 'views', 'avg_order_amount', 'total_spent', 
-                             'num_orders', 'avg_price', 'days_since_registration']].copy()
-            
-            # Fill NaN values
-            features_df = features_df.fillna(features_df.mean())
-            
-            # Define target variable - purchase intention (based on frequency and spending)
-            # Higher intention if user orders frequently and spends more
-            df['purchase_frequency'] = df.groupby(['user_id', 'category_id'])['order_id'].transform('count')
-            df['category_spending'] = df.groupby(['user_id', 'category_id'])['amount'].transform('sum')
-            
-            # Normalize spending and frequency to create a purchase intention score (0-100)
-            max_freq = df['purchase_frequency'].max()
-            max_spending = df['category_spending'].max()
-            
-            if max_freq > 0:
-                df['frequency_score'] = (df['purchase_frequency'] / max_freq) * 50
-            else:
-                df['frequency_score'] = 0
-                
-            if max_spending > 0:
-                df['spending_score'] = (df['category_spending'] / max_spending) * 50
-            else:
-                df['spending_score'] = 0
-                
-            df['purchase_intention'] = df['frequency_score'] + df['spending_score']
-            
-            # Prepare features and target
-            X = features_df[['category_id', 'price', 'views', 'avg_order_amount', 'total_spent', 
-                           'num_orders', 'avg_price', 'days_since_registration']]
-            y = df['purchase_intention']
-            
-            # Train Random Forest model
-            rf_model = RandomForestRegressor(n_estimators=100, random_state=42, max_depth=10)
-            rf_model.fit(X, y)
-            
-            # Prepare data for prediction - predict for each category
-            category_ids = df['category_id'].unique()
+
+            df['create_time'] = pd.to_datetime(df['create_time'], errors='coerce')
+            df = df.dropna(subset=['create_time', 'user_id', 'category_id'])
+            if df.empty:
+                result = [{"name": cat['name'], "value": 50.0} for cat in category_data]
+                return SuccessResponse(data=result)
+
+            for col in ['amount', 'price', 'views']:
+                df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+
+            # Allocate multi-goods order amount to joined order lines to avoid repeated amount inflation.
+            line_counts = df.groupby('order_id')['goods_id'].transform('count').replace(0, 1)
+            df['line_amount'] = df['amount'] / line_counts
+            max_date = df['create_time'].max()
+            cutoff_date = max_date - pd.Timedelta(days=30)
+
+            def build_category_score(data_frame):
+                recent_cutoff = data_frame['create_time'].max() - pd.Timedelta(days=30)
+                prev_cutoff = data_frame['create_time'].max() - pd.Timedelta(days=60)
+                total = data_frame.groupby('category_id').agg(
+                    total_orders=('order_id', 'nunique'),
+                    total_spend=('line_amount', 'sum'),
+                    users=('user_id', 'nunique'),
+                    avg_views=('views', 'mean')
+                ).reset_index()
+                recent = data_frame[data_frame['create_time'] > recent_cutoff].groupby('category_id').agg(
+                    recent_orders=('order_id', 'nunique')
+                ).reset_index()
+                previous = data_frame[
+                    (data_frame['create_time'] > prev_cutoff) &
+                    (data_frame['create_time'] <= recent_cutoff)
+                ].groupby('category_id').agg(previous_orders=('order_id', 'nunique')).reset_index()
+                score_df = total.merge(recent, on='category_id', how='left').merge(previous, on='category_id', how='left')
+                score_df = score_df.fillna(0)
+                score_df['growth'] = (score_df['recent_orders'] + 1) / (score_df['previous_orders'] + 1)
+
+                def normalize(series):
+                    max_value = series.max()
+                    if max_value <= 0:
+                        return series * 0
+                    return series / max_value
+
+                score_df['score'] = (
+                    normalize(score_df['recent_orders']) * 40 +
+                    normalize(score_df['users']) * 20 +
+                    normalize(score_df['total_spend']) * 20 +
+                    normalize(score_df['avg_views']) * 10 +
+                    normalize(score_df['growth']) * 10
+                )
+                return score_df[['category_id', 'score']]
+
             predictions = []
-            
-            for cat_id in category_ids:
-                # Create feature vector for this category
-                cat_mask = (df['category_id'] == cat_id)
-                cat_data = df[cat_mask]
-                
-                if not cat_data.empty:
-                    # Use average features for this category
-                    avg_features = {
-                        'price': cat_data['price'].mean(),
-                        'views': cat_data['views'].mean(),
-                        'avg_order_amount': cat_data['avg_order_amount'].mean(),
-                        'total_spent': cat_data['total_spent'].mean(),
-                        'num_orders': cat_data['num_orders'].mean(),
-                        'avg_price': cat_data['avg_price'].mean(),
-                        'days_since_registration': cat_data['days_since_registration'].mean()
-                    }
-                    
-                    # Create prediction input
-                    pred_input = np.array([[cat_id, 
-                                          avg_features['price'], 
-                                          avg_features['views'], 
-                                          avg_features['avg_order_amount'], 
-                                          avg_features['total_spent'], 
-                                          avg_features['num_orders'], 
-                                          avg_features['avg_price'], 
-                                          avg_features['days_since_registration']]])
-                    
-                    # Make prediction
-                    pred_value = rf_model.predict(pred_input)[0]
-                    
-                    # Bound the prediction between 0 and 100
-                    pred_value = max(0, min(100, round(float(pred_value), 2)))
-                    
-                    # Find category name
-                    cat_name = next((cat['name'] for cat in category_data if cat['id'] == cat_id), f"Category {cat_id}")
-                    
-                    predictions.append({"name": cat_name, "value": pred_value})
-                
-            # If there are categories with no orders, add default values
-            existing_cats = {pred['name'] for pred in predictions}
+            history_df = df[df['create_time'] <= cutoff_date].copy()
+            future_df = df[df['create_time'] > cutoff_date].copy()
+
+            if (
+                not history_df.empty and
+                not future_df.empty and
+                history_df['user_id'].nunique() > 1 and
+                history_df['category_id'].nunique() > 1
+            ):
+                users = history_df['user_id'].dropna().unique()
+                categories = [cat['id'] for cat in category_data]
+                sample_rows = []
+                for user_id in users:
+                    user_history = history_df[history_df['user_id'] == user_id]
+                    user_total_orders = user_history['order_id'].nunique()
+                    user_total_spend = user_history['line_amount'].sum()
+                    user_avg_amount = user_history['line_amount'].mean() if not user_history.empty else 0
+                    for category_id in categories:
+                        category_history = history_df[history_df['category_id'] == category_id]
+                        user_category_history = user_history[user_history['category_id'] == category_id]
+                        category_future = future_df[
+                            (future_df['user_id'] == user_id) &
+                            (future_df['category_id'] == category_id)
+                        ]
+                        if not user_category_history.empty:
+                            recency_days = (cutoff_date - user_category_history['create_time'].max()).days
+                        else:
+                            recency_days = 999
+                        sample_rows.append({
+                            'category_id': category_id,
+                            'user_total_orders': user_total_orders,
+                            'user_total_spend': user_total_spend,
+                            'user_avg_amount': user_avg_amount,
+                            'user_category_orders': user_category_history['order_id'].nunique(),
+                            'user_category_spend': user_category_history['line_amount'].sum(),
+                            'category_orders': category_history['order_id'].nunique(),
+                            'category_spend': category_history['line_amount'].sum(),
+                            'category_avg_price': category_history['price'].mean() if not category_history.empty else 0,
+                            'category_avg_views': category_history['views'].mean() if not category_history.empty else 0,
+                            'recency_days': recency_days,
+                            'label': 1 if not category_future.empty else 0
+                        })
+
+                train_df = pd.DataFrame(sample_rows)
+                if not train_df.empty and train_df['label'].nunique() > 1:
+                    feature_cols = [
+                        'category_id', 'user_total_orders', 'user_total_spend', 'user_avg_amount',
+                        'user_category_orders', 'user_category_spend', 'category_orders',
+                        'category_spend', 'category_avg_price', 'category_avg_views', 'recency_days'
+                    ]
+                    X = train_df[feature_cols].replace([np.inf, -np.inf], 0).fillna(0)
+                    y = train_df['label']
+                    rf_model = RandomForestClassifier(
+                        n_estimators=120,
+                        random_state=42,
+                        max_depth=8,
+                        min_samples_leaf=2,
+                        class_weight='balanced'
+                    )
+                    rf_model.fit(X, y)
+
+                    current_scores = []
+                    for user_id in users:
+                        user_history = df[df['user_id'] == user_id]
+                        user_total_orders = user_history['order_id'].nunique()
+                        user_total_spend = user_history['line_amount'].sum()
+                        user_avg_amount = user_history['line_amount'].mean() if not user_history.empty else 0
+                        for category_id in categories:
+                            category_history = df[df['category_id'] == category_id]
+                            user_category_history = user_history[user_history['category_id'] == category_id]
+                            if not user_category_history.empty:
+                                recency_days = (max_date - user_category_history['create_time'].max()).days
+                            else:
+                                recency_days = 999
+                            current_scores.append({
+                                'category_id': category_id,
+                                'user_total_orders': user_total_orders,
+                                'user_total_spend': user_total_spend,
+                                'user_avg_amount': user_avg_amount,
+                                'user_category_orders': user_category_history['order_id'].nunique(),
+                                'user_category_spend': user_category_history['line_amount'].sum(),
+                                'category_orders': category_history['order_id'].nunique(),
+                                'category_spend': category_history['line_amount'].sum(),
+                                'category_avg_price': category_history['price'].mean() if not category_history.empty else 0,
+                                'category_avg_views': category_history['views'].mean() if not category_history.empty else 0,
+                                'recency_days': recency_days
+                            })
+                    current_df = pd.DataFrame(current_scores)
+                    current_X = current_df[feature_cols].replace([np.inf, -np.inf], 0).fillna(0)
+                    current_df['score'] = rf_model.predict_proba(current_X)[:, 1] * 100
+                    category_scores = current_df.groupby('category_id')['score'].mean().reset_index()
+                else:
+                    category_scores = build_category_score(df)
+            else:
+                category_scores = build_category_score(df)
+
+            category_score_map = {
+                row['category_id']: max(0, min(100, round(float(row['score']), 2)))
+                for _, row in category_scores.iterrows()
+            }
             for cat in category_data:
-                if cat['name'] not in existing_cats:
-                    predictions.append({"name": cat['name'], "value": 30.0})  # Default medium intention
-            
+                predictions.append({
+                    "name": cat['name'],
+                    "value": category_score_map.get(cat['id'], 30.0)
+                })
+
             return SuccessResponse(data=predictions)
-            
+
         except Exception as e:
-            # Fallback to simple calculation if Random Forest fails
             print(f"Error in Random Forest prediction: {str(e)}")
             sql = """SELECT c.name AS `name`, 
                         ROUND(AVG(
@@ -2726,7 +2883,8 @@ class topRegionUserPurchasePowerView(APIView):
 
 
 # 统计-城市用户购买行为预测趋势
-class cityUserPurchaseBehaviorTrendView(APIView):
+#todo
+class _legacyCityUserPurchaseBehaviorTrendView(APIView):
     def get(self,request):
         '''
         Predict city user purchase behavior trend for next 7 days using Random Forest algorithm
@@ -3049,7 +3207,7 @@ class provincePriceStatisView(APIView):
         return SuccessResponse(data=result)
 
 
-# 统计-产品销量前10名省份统�?
+# 统计-产品销量前10名省份统?
 class provinceTopSalesStatisView(APIView):
     def get(self, request):
         '''
@@ -3071,7 +3229,7 @@ class provinceTopSalesStatisView(APIView):
         return SuccessResponse(data=result)
 
 
-# 统计-产品销量前10名城市统�?
+# 统计-产品销量前10名城市统?
 class cityTopSalesStatisView(APIView):
     def get(self, request):
         '''
@@ -3235,7 +3393,7 @@ class orderProvinceSalesStatisView(APIView):
         return SuccessResponse(data=result)
 
 
-# 统计-基于订单的各个省份订单数量统�?
+# 统计-基于订单的各个省份订单数量统?
 class orderProvinceCountStatisView(APIView):
     def get(self, request):
         '''
@@ -3472,3 +3630,163 @@ class orderProvinceTopSalesStatisView(APIView):
                 data = dict(zip(columns, row))
                 result.append(data)
         return SuccessResponse(data=result)
+
+
+# Final URL-compatible override for city purchase behavior forecasting.
+class cityUserPurchaseBehaviorTrendView(APIView):
+    def get(self, request):
+        '''
+        Predict city user purchase behavior trend for next 7 days with RandomForestRegressor.
+
+        Response shape is kept as [{"name": city, "values": [day1..day7], "total": total}].
+        '''
+        return SuccessResponse(data=predict_city_purchase_trend())
+        try:
+            with connection.cursor() as cursor:
+                sql = """SELECT o.id as order_id, o.amount, o.user_id, o.create_time, o.city
+                         FROM orders o
+                         WHERE o.city IS NOT NULL AND o.city != '' AND o.create_time IS NOT NULL"""
+                cursor.execute(sql)
+                columns = [col[0] for col in cursor.description]
+                rows = cursor.fetchall()
+                order_data = [dict(zip(columns, row)) for row in rows]
+
+            df = pd.DataFrame(order_data)
+            if df.empty:
+                return SuccessResponse(data=[])
+
+            df['create_time'] = pd.to_datetime(df['create_time'], errors='coerce')
+            df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0)
+            df = df.dropna(subset=['create_time', 'city'])
+            if df.empty:
+                return SuccessResponse(data=[])
+
+            df['date'] = pd.to_datetime(df['create_time'].dt.date)
+            daily = df.groupby(['city', 'date']).agg(
+                amount=('amount', 'sum'),
+                order_count=('order_id', 'nunique'),
+                user_count=('user_id', 'nunique')
+            ).reset_index()
+
+            max_date = daily['date'].max()
+            min_date = daily['date'].min()
+            all_dates = pd.date_range(min_date, max_date, freq='D')
+            city_rank = daily[daily['date'] >= max_date - pd.Timedelta(days=30)].groupby('city').agg(
+                rank_amount=('amount', 'sum'),
+                rank_orders=('order_count', 'sum')
+            ).reset_index().sort_values(['rank_amount', 'rank_orders'], ascending=False)
+
+            feature_cols = ['lag_1', 'rolling_7', 'rolling_14', 'day_of_week', 'order_count', 'user_count']
+            train_frames = []
+            city_daily_map = {}
+            for city in city_rank['city']:
+                city_daily = daily[daily['city'] == city].set_index('date').reindex(all_dates)
+                city_daily[['amount', 'order_count', 'user_count']] = city_daily[['amount', 'order_count', 'user_count']].fillna(0)
+                city_daily['city'] = city
+                city_daily['day_of_week'] = city_daily.index.dayofweek
+                city_daily['lag_1'] = city_daily['amount'].shift(1)
+                city_daily['rolling_7'] = city_daily['amount'].shift(1).rolling(7, min_periods=1).mean()
+                city_daily['rolling_14'] = city_daily['amount'].shift(1).rolling(14, min_periods=1).mean()
+                city_daily = city_daily.dropna(subset=['lag_1', 'rolling_7', 'rolling_14'])
+                city_daily_map[city] = city_daily
+                train_frames.append(city_daily.reset_index().rename(columns={'index': 'date'}))
+
+            if not train_frames:
+                return SuccessResponse(data=[])
+
+            train_df = pd.concat(train_frames, ignore_index=True)
+            train_df[feature_cols] = train_df[feature_cols].replace([np.inf, -np.inf], 0).fillna(0)
+            if train_df.empty:
+                return SuccessResponse(data=[])
+
+            model = RandomForestRegressor(
+                n_estimators=160,
+                random_state=42,
+                max_depth=10,
+                min_samples_leaf=2
+            )
+            model.fit(train_df[feature_cols], train_df['amount'])
+
+            predictions = []
+            for _, city_row in city_rank.iterrows():
+                city = city_row['city']
+                city_daily = daily[daily['city'] == city].set_index('date').reindex(all_dates)
+                city_daily[['amount', 'order_count', 'user_count']] = city_daily[['amount', 'order_count', 'user_count']].fillna(0)
+                amount_history = [float(v) for v in city_daily['amount'].tolist()]
+                order_history = city_daily['order_count']
+                user_history = city_daily['user_count']
+                positive_amounts = city_daily['amount'][city_daily['amount'] > 0]
+                recent_positive_amounts = city_daily['amount'].tail(14)
+                recent_positive_amounts = recent_positive_amounts[recent_positive_amounts > 0]
+                baseline_value = recent_positive_amounts.mean()
+                if pd.isna(baseline_value) or baseline_value <= 0:
+                    baseline_value = positive_amounts.mean()
+                if pd.isna(baseline_value) or baseline_value <= 0:
+                    baseline_value = 0
+
+                daily_values = []
+                for day in range(7):
+                    forecast_date = max_date + pd.Timedelta(days=day + 1)
+                    weekday = forecast_date.dayofweek
+                    same_weekday_orders = order_history[order_history.index.dayofweek == weekday]
+                    same_weekday_users = user_history[user_history.index.dayofweek == weekday]
+                    order_count = same_weekday_orders[same_weekday_orders > 0].tail(4).mean()
+                    user_count = same_weekday_users[same_weekday_users > 0].tail(4).mean()
+                    if pd.isna(order_count) or order_count <= 0:
+                        order_count = order_history[order_history > 0].tail(7).mean()
+                    if pd.isna(user_count) or user_count <= 0:
+                        user_count = user_history[user_history > 0].tail(7).mean()
+
+                    history_series = pd.Series(amount_history)
+                    rolling_7 = history_series.tail(7).mean() if len(history_series) else 0
+                    rolling_14 = history_series.tail(14).mean() if len(history_series) else 0
+                    if baseline_value > 0:
+                        rolling_7 = max(float(rolling_7), float(baseline_value) * 0.2)
+                        rolling_14 = max(float(rolling_14), float(baseline_value) * 0.2)
+                    pred_input = pd.DataFrame([{
+                        'lag_1': amount_history[-1] if amount_history else 0,
+                        'rolling_7': rolling_7,
+                        'rolling_14': rolling_14,
+                        'day_of_week': weekday,
+                        'order_count': 0 if pd.isna(order_count) else float(order_count),
+                        'user_count': 0 if pd.isna(user_count) else float(user_count)
+                    }], columns=feature_cols)
+                    model_value = max(0, float(model.predict(pred_input)[0]))
+                    if baseline_value > 0:
+                        daily_value = max(model_value * 0.8 + float(baseline_value) * 0.2, float(baseline_value) * 0.05)
+                    else:
+                        daily_value = model_value
+                    daily_values.append(round(float(daily_value), 2))
+                    amount_history.append(daily_value)
+
+                predictions.append({
+                    "name": city,
+                    "values": daily_values,
+                    "total": round(float(sum(daily_values)), 2)
+                })
+
+            return SuccessResponse(data=predictions)
+
+        except Exception as e:
+            print(f"Error in city forecast prediction: {str(e)}")
+            with connection.cursor() as cursor:
+                sql = """SELECT IFNULL(o.city, '鏈煡鍩庡競') AS `name`,
+                            ROUND(AVG(o.amount) * 7, 2) AS `value`
+                         FROM orders o
+                         WHERE o.city IS NOT NULL AND o.city != ''
+                         GROUP BY o.city
+                         ORDER BY SUM(o.amount) DESC LIMIT 10"""
+                cursor.execute(sql, None)
+                columns = [col[0] for col in cursor.description]
+                rows = cursor.fetchall()
+                result = []
+                for row in rows:
+                    data = dict(zip(columns, row))
+                    total_value = float(data['value']) if data['value'] is not None else 0.0
+                    daily_values = [round(total_value / 7, 2) for _ in range(7)]
+                    result.append({
+                        "name": data['name'],
+                        "values": daily_values,
+                        "total": round(float(sum(daily_values)), 2)
+                    })
+            return SuccessResponse(data=result)
