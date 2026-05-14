@@ -116,7 +116,7 @@ class ImportDataToHDFS(APIView):
 # Import necessary modules for Spark
 try:
     from pyspark.sql import SparkSession
-    from pyspark.sql.functions import col, count, avg, sum as spark_sum, round as spark_round
+    from pyspark.sql.functions import col, count, avg, sum as spark_sum, round as spark_round, expr
     SPARK_AVAILABLE = True
 except ImportError:
     SPARK_AVAILABLE = False
@@ -131,6 +131,7 @@ _spark_session_lock = threading.RLock()
 _shared_spark_session = None
 _last_spark_access = 0
 _spark_idle_monitor_started = False
+_spark_active_requests = 0
 
 
 def _new_cluster_spark_session():
@@ -163,7 +164,7 @@ def _new_cluster_spark_session():
 
 
 def create_cluster_spark_session(app_name):
-    global _last_spark_access, _shared_spark_session
+    global _last_spark_access, _shared_spark_session, _spark_active_requests
 
     with _spark_session_lock:
         try:
@@ -183,6 +184,7 @@ def create_cluster_spark_session(app_name):
             _start_spark_idle_monitor_locked()
 
         _last_spark_access = time.time()
+        _spark_active_requests += 1
 
     sc = _shared_spark_session.sparkContext
     sc.setJobGroup(app_name, app_name, interruptOnCancel=True)
@@ -191,12 +193,17 @@ def create_cluster_spark_session(app_name):
 
 
 def stop_spark_session(spark):
+    global _last_spark_access, _spark_active_requests
+
     if spark:
         try:
             spark.sparkContext.setJobGroup(None, None)
             spark.sparkContext.setLocalProperty("spark.scheduler.pool", None)
         except Exception:
             pass
+    with _spark_session_lock:
+        _spark_active_requests = max(0, _spark_active_requests - 1)
+        _last_spark_access = time.time()
 
 
 def shutdown_cluster_spark_session():
@@ -239,6 +246,8 @@ def _spark_idle_monitor_loop():
                 continue
             idle_seconds = time.time() - _last_spark_access
             if idle_seconds < SPARK_IDLE_TIMEOUT_SECONDS:
+                continue
+            if _spark_active_requests > 0:
                 continue
             if _spark_has_active_jobs(spark):
                 continue
@@ -471,36 +480,58 @@ class SparkUserCategoryPreferenceView(APIView):
         try:
             # Initialize Spark session on the standalone Spark cluster.
             spark = create_cluster_spark_session("EcommerceAnalysisUserCategoryPreference")
+            logging.error("[SPARK] SparkUserCategoryPreferenceView submitted to spark://localhost:7077")
+            print("[SPARK] SparkUserCategoryPreferenceView submitted to spark://localhost:7077", flush=True)
             
             # Read data from HDFS directly using Spark
             try:
-                # Attempt to read from HDFS - Spark will handle the connection directly
-                orders_df = spark.read.option("header", "true").csv("hdfs://localhost:9000/ecommerce/analysis/orders_*.csv")
-                goods_df = spark.read.option("header", "true").csv("hdfs://localhost:9000/ecommerce/analysis/goods_*.csv")
-                categories_df = spark.read.option("header", "true").csv("hdfs://localhost:9000/ecommerce/analysis/categories_*.csv")
+                from hdfs import InsecureClient
+                hdfs_client = InsecureClient('http://localhost:9870', user='hadoop')
+                hdfs_path = '/ecommerce/analysis/'
+                files = hdfs_client.list(hdfs_path) if hdfs_client.status(hdfs_path, strict=False) else []
+                latest_orders_file = get_latest_file(files, 'orders')
+                latest_goods_file = get_latest_file(files, 'goods')
+                latest_categories_file = get_latest_file(files, 'categories')
+
+                if not latest_orders_file or not latest_goods_file or not latest_categories_file:
+                    raise FileNotFoundError("HDFS latest orders/goods/categories file not found")
+
+                orders_df = spark.read.option("header", "true").csv(f"hdfs://localhost:9000{hdfs_path}{latest_orders_file}")
+                goods_df = spark.read.option("header", "true").csv(f"hdfs://localhost:9000{hdfs_path}{latest_goods_file}")
+                categories_df = spark.read.option("header", "true").csv(f"hdfs://localhost:9000{hdfs_path}{latest_categories_file}")
                 
                 if orders_df is not None and goods_df is not None and categories_df is not None:
-                    # Since goodids in orders is a comma-separated string, we need to handle it differently
-                    # We'll join orders with goods and categories using category_id
-                    # First, join goods with categories
-                    goods_cat_df = goods_df.join(categories_df, goods_df.category_id == categories_df.id, 'inner')
-                    
-                    # Then join with orders
-                    result_df = orders_df.join(goods_cat_df, 
-                                             orders_df.goodids.contains(goods_cat_df.id.cast("string")), 
-                                             'inner') \
-                                       .groupBy(categories_df.name.alias('name')) \
-                                       .agg(count(orders_df.id).alias('value'))
+                    order_goods_df = orders_df.alias("o").select(
+                        col("o.id").alias("order_id"),
+                        expr("explode(transform(split(o.goodids, ','), x -> trim(x)))").alias("goods_id")
+                    ).filter(col("goods_id") != "")
+
+                    goods_cat_df = goods_df.alias("g").join(
+                        categories_df.alias("c"),
+                        col("g.category_id") == col("c.id"),
+                        "inner"
+                    ).select(
+                        col("g.id").cast("string").alias("goods_id"),
+                        col("c.name").alias("category_name")
+                    )
+
+                    result_df = order_goods_df.alias("og").join(
+                        goods_cat_df.alias("gc"),
+                        col("og.goods_id") == col("gc.goods_id"),
+                        "inner"
+                    ).groupBy(col("gc.category_name").alias("name")) \
+                     .agg(count(col("og.order_id")).alias("value"))
                     
                     # Convert to Pandas and then to dictionary list
                     result_pd = result_df.toPandas()
                     result = result_pd.to_dict('records')
-                    logging.error("接口SparkUserCategoryPreferenceView提交任务并且完成")
+                    logging.error("[SPARK] SparkUserCategoryPreferenceView completed on spark://localhost:7077")
+                    print("[SPARK] SparkUserCategoryPreferenceView completed on spark://localhost:7077", flush=True)
                     return SuccessResponse(data=result)
             
             except Exception as hdfs_error:
-                # Suppress console error output
-                pass  # HDFS error silently handled
+                logging.exception("[SPARK] SparkUserCategoryPreferenceView failed, fallback to SQL: %s", hdfs_error)
+                print(f"[SPARK] SparkUserCategoryPreferenceView failed, fallback to SQL: {hdfs_error}", flush=True)
             finally:
                 stop_spark_session(spark)
             
@@ -604,14 +635,21 @@ class SparkCategoryPurchaseFrequencyView(APIView):
                             categories_df = spark.read.option("header", "true").csv(f"hdfs://localhost:9000{file_path}")
                     
                     if orders_df is not None and goods_df is not None and categories_df is not None:
-                        # Join dataframes
-                        goods_cat_df = goods_df.join(categories_df, goods_df.category_id == categories_df.id, 'inner')
-                        result_df = orders_df.join(goods_cat_df, 
-                                                 orders_df.goodids.contains(goods_cat_df.id.cast("string")), 
-                                                 'inner') \
-                                           .groupBy(categories_df.name.alias('name')) \
-                                           .agg(count(orders_df.id).alias('value')) \
-                                           .orderBy(col("value").desc())
+                        goods_cat_df = goods_df.alias("g").join(
+                            categories_df.alias("c"),
+                            col("g.category_id") == col("c.id"),
+                            "inner"
+                        ).select(
+                            col("g.id").cast("string").alias("goods_id"),
+                            col("c.name").alias("category_name")
+                        )
+                        result_df = orders_df.alias("o").join(
+                            goods_cat_df.alias("gc"),
+                            expr("array_contains(transform(split(o.goodids, ','), x -> trim(x)), gc.goods_id)"),
+                            "inner"
+                        ).groupBy(col("gc.category_name").alias("name")) \
+                         .agg(count(col("o.id")).alias("value")) \
+                         .orderBy(col("value").desc())
                         
                         # Convert to Pandas and then to dictionary list
                         result_pd = result_df.toPandas()
@@ -1244,15 +1282,21 @@ class SparkUserCategoryRetentionView(APIView):
                             categories_df = spark.read.option("header", "true").csv(f"hdfs://localhost:9000{file_path}")
                     
                     if orders_df is not None and goods_df is not None and categories_df is not None:
-                        # Join goods with categories
-                        goods_cat_df = goods_df.join(categories_df, goods_df.category_id == categories_df.id, 'inner')
-                        
-                        # Then join with orders
-                        result_df = orders_df.join(goods_cat_df, 
-                                                 orders_df.goodids.contains(goods_cat_df.id.cast("string")), 
-                                                 'inner') \
-                                           .groupBy(categories_df.name.alias('name')) \
-                                           .agg(count(orders_df.id).alias('value'))
+                        goods_cat_df = goods_df.alias("g").join(
+                            categories_df.alias("c"),
+                            col("g.category_id") == col("c.id"),
+                            "inner"
+                        ).select(
+                            col("g.id").cast("string").alias("goods_id"),
+                            col("c.name").alias("category_name")
+                        )
+
+                        result_df = orders_df.alias("o").join(
+                            goods_cat_df.alias("gc"),
+                            expr("array_contains(transform(split(o.goodids, ','), x -> trim(x)), gc.goods_id)"),
+                            "inner"
+                        ).groupBy(col("gc.category_name").alias("name")) \
+                         .agg(count(col("o.id")).alias("value"))
                         
                         # Convert to Pandas and then to dictionary list
                         result_pd = result_df.toPandas()
@@ -1366,15 +1410,21 @@ class SparkPurchaseIntentionPredictionView(APIView):
                             categories_df = spark.read.option("header", "true").csv(f"hdfs://localhost:9000{file_path}")
                     
                     if orders_df is not None and goods_df is not None and categories_df is not None:
-                        # Join goods with categories
-                        goods_cat_df = goods_df.join(categories_df, goods_df.category_id == categories_df.id, 'inner')
-                        
-                        # Then join with orders
-                        result_df = orders_df.join(goods_cat_df, 
-                                                 orders_df.goodids.contains(goods_cat_df.id.cast("string")), 
-                                                 'inner') \
-                                           .groupBy(categories_df.name.alias('name')) \
-                                           .agg(count(orders_df.id).alias('value'))
+                        goods_cat_df = goods_df.alias("g").join(
+                            categories_df.alias("c"),
+                            col("g.category_id") == col("c.id"),
+                            "inner"
+                        ).select(
+                            col("g.id").cast("string").alias("goods_id"),
+                            col("c.name").alias("category_name")
+                        )
+
+                        result_df = orders_df.alias("o").join(
+                            goods_cat_df.alias("gc"),
+                            expr("array_contains(transform(split(o.goodids, ','), x -> trim(x)), gc.goods_id)"),
+                            "inner"
+                        ).groupBy(col("gc.category_name").alias("name")) \
+                         .agg(count(col("o.id")).alias("value"))
                         
                         # Convert to Pandas and then to dictionary list
                         result_pd = result_df.toPandas()
