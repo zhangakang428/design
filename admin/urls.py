@@ -47,6 +47,7 @@ from business.views.import_data import ImportDataToHDFS, SparkRegionUserPurchase
 
 urlpatterns = [
     path('login', LoginView.as_view()),
+    path('puser', Puser.as_view()),
     path('register', RegisterView.as_view()),
     path('logout/<str:id>', LogoutView.as_view()),
     path('user', UserView.as_view(),name="user"),

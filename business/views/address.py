@@ -1,4 +1,6 @@
 from datetime import datetime
+from symtable import Class
+
 from django.apps import apps
 from django.core.paginator import Paginator
 from django.http import HttpResponse
@@ -130,3 +132,7 @@ class AddressExport(APIView):
             sheet.append(sheet_data)
         wb.save(response)
         return response
+
+class Puser(APIView):
+    def get(self, request):
+        return SuccessResponse(data=None,msg=" ",code=status.HTTP_200_OK)
